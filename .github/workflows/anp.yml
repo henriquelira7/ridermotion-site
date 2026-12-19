@@ -1,0 +1,57 @@
+# Atualiza dados/anp/<UF>.anp uma vez por mês a partir dos dados abertos da ANP (cadastro dos
+# postos, com a bandeira, e as fiscalizações desde 2019). O app Rider Motion baixa o arquivo do
+# estado quando o guardado tem mais de 30 dias; sem ele, usa o que veio dentro do app.
+# Também dá para rodar na mão: aba Actions › Postos da ANP › Run workflow.
+name: Postos da ANP
+
+on:
+  schedule:
+    - cron: "0 7 3 * *" # dia 3 de cada mês, 07:00 UTC (04:00 em Brasília)
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+concurrency:
+  group: anp
+  cancel-in-progress: false
+
+jobs:
+  anp:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Instalar openpyxl
+        run: pip install openpyxl
+
+      - name: Gerar os arquivos dos estados
+        env:
+          ANP_OUT: dados/anp
+          ANP_STAMP: today
+        run: python scripts/anp.py
+
+      - name: Publicar se mudou
+        run: |
+          # só os postos importam: a data muda todo mês e sozinha não justifica commit
+          changed=0
+          for f in dados/anp/*.anp; do
+            if ! git show "HEAD:$f" > /tmp/old.anp 2>/dev/null; then changed=1; break; fi
+            if ! python -c "import json,sys; a=json.load(open('/tmp/old.anp',encoding='utf-8')); b=json.load(open(sys.argv[1],encoding='utf-8')); sys.exit(0 if a['postos']==b['postos'] else 1)" "$f"; then
+              changed=1; break
+            fi
+          done
+          if [ "$changed" = 0 ]; then
+            echo "Nenhum posto mudou."
+            exit 0
+          fi
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git add dados/anp
+          git commit -m "Postos da ANP: atualização de $(date -u +%Y-%m)"
+          git push
