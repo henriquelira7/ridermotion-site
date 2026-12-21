@@ -1,137 +1,142 @@
 """
-Gera dados/radares-br.json a partir de um extrato do OpenStreetMap (.osm.pbf do Geofabrik).
+Gera dados/radares-br.json a partir do Pardal (https://github.com/Murkiriel/pardal), que junta
+OpenStreetMap, DNIT, ANTT, PRF, Inmetro, DERs e prefeituras num arquivo só, com o sentido
+fiscalizado já em graus (calculado pela geometria da via, não pela tag `direction` do OSM, que
+na maioria das rodovias aponta o sentido contrário).
 
-Mesma regra que o app Rider Motion usava com a Overpass API:
-  - nós com highway=speed_camera;
-  - relações type=enforcement com enforcement=maxspeed/average_speed (velocidade) ou
-    traffic_signals (avanço de sinal): os nós com papel "device" são os aparelhos.
+Uso:
+  python scripts/radares.py dados/radares-br.json [--min 10000]
+  python scripts/radares.py dados/radares-br.json --zip pardal-brasil-radares.zip   (arquivo local)
 
-Uso: python scripts/radares.py brazil-latest.osm.pbf dados/radares-br.json [--min 500]
+Formato da saída (compacto, o app lê em src/features/nav/radars.ts). Continua "v": 1 porque as
+versões antigas do app recusam outro número; as colunas novas vêm no fim e são ignoradas por elas:
+  {"v": 1, "generated": "...", "attribution": "...", "sources": "...", "count": N,
+   "radars": [[id, lat, lon, maxspeed|null, direction|null, kind, source, end_lat|null, end_lon|null], ...]}
+  kind: "s" velocidade (radar fixo ou lombada eletrônica), "r" avanço de sinal,
+        "t" radar de trecho (velocidade média; o fim fica em end_lat/end_lon).
+  O app antigo lê "t" como radar de velocidade no começo do trecho.
 
-Formato da saída (compacto, o app lê em src/features/nav/radars.ts):
-  {"v": 1, "generated": "...", "attribution": "...", "count": N,
-   "radars": [[id, lat, lon, maxspeed|null, direction|null, "s"|"r"], ...]}
+Só entram os radares ativos (active = 1: fora os desligados e os com aferição do Inmetro vencida).
 
-Dados © colaboradores do OpenStreetMap, licença ODbL (o arquivo gerado também é ODbL).
+Dados: ODbL 1.0 (base derivada do OpenStreetMap). Cite "© colaboradores do OpenStreetMap" e as
+fontes do Pardal; o arquivo gerado também é ODbL.
 """
 
 import argparse
+import csv
 import datetime as dt
+import hashlib
+import io
 import json
-import re
 import sys
+import urllib.request
+import zipfile
 
-import osmium
-
-CARD = {
-    "N": 0, "NNE": 22.5, "NE": 45, "ENE": 67.5, "E": 90, "ESE": 112.5, "SE": 135,
-    "SSE": 157.5, "S": 180, "SSW": 202.5, "SW": 225, "WSW": 247.5, "W": 270,
-    "WNW": 292.5, "NW": 315, "NNW": 337.5,
-}
-
-
-def parse_maxspeed(v):
-    """'60', '60 km/h', '40 mph' -> km/h (inteiro)."""
-    if not v:
-        return None
-    m = re.search(r"(\d+(?:\.\d+)?)\s*(mph)?", v, re.I)
-    if not m:
-        return None
-    n = float(m.group(1))
-    kmh = round(n * 1.609 if m.group(2) else n)
-    return kmh if 5 <= kmh <= 200 else None
+BASE = "https://github.com/Murkiriel/pardal/releases/latest/download/"
+ZIP_NAME = "pardal-brasil-radares.zip"
+CSV_NAME = "brasil/radares.csv"
+KIND = {"FIXED": "s", "RED_LIGHT": "r", "SECTION": "t"}
 
 
-def parse_direction(v):
+def fetch(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "ridermotion-site-radares"})
+    with urllib.request.urlopen(req, timeout=180) as res:
+        return res.read()
+
+
+def download_zip():
+    """Baixa o zip do Brasil e confere o sha256 contra o SHA256SUMS.txt da mesma release."""
+    data = fetch(BASE + ZIP_NAME)
+    sums = fetch(BASE + "SHA256SUMS.txt").decode("utf-8")
+    want = next((ln.split()[0] for ln in sums.splitlines() if ln.strip().endswith(ZIP_NAME)), None)
+    got = hashlib.sha256(data).hexdigest()
+    if want and want.lower() != got:
+        # a release pode ter trocado entre os dois downloads: tenta mais uma vez
+        data = fetch(BASE + ZIP_NAME)
+        got = hashlib.sha256(data).hexdigest()
+        if want.lower() != got:
+            sys.exit(f"sha256 não confere ({got} != {want}): não publica.")
+    return data
+
+
+def num(v, cast=float):
+    v = (v or "").strip()
     if not v:
         return None
     try:
-        return round(float(v) % 360, 1)
+        return cast(float(v))
     except ValueError:
-        return CARD.get(v.strip().upper())
+        return None
+
+
+def license_sources(z):
+    """Fontes listadas no LICENCA-DADOS.txt do pacote (para os créditos)."""
+    try:
+        txt = z.read("brasil/LICENCA-DADOS.txt").decode("utf-8", "replace")
+    except KeyError:
+        return ""
+    for ln in txt.splitlines():
+        if ln.startswith("Fontes dos radares"):
+            return ln.split(":", 1)[1].strip().rstrip(".")
+    return ""
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("pbf")
     ap.add_argument("out")
+    ap.add_argument("--zip", help="zip do Pardal já baixado (senão baixa a release mais nova)")
     ap.add_argument("--min", type=int, default=0, help="falha se achar menos radares que isso")
     args = ap.parse_args()
 
-    # 1) relações de fiscalização: quais nós são aparelhos e de que tipo
-    devices = {}  # node id -> {kind, maxspeed, direction}
-    for rel in osmium.FileProcessor(args.pbf, osmium.osm.RELATION).with_filter(
-        osmium.filter.TagFilter(("type", "enforcement"))
-    ):
-        enf = rel.tags.get("enforcement", "")
-        if re.search(r"maxspeed|average_speed", enf):
-            kind = "s"
-        elif "traffic_signals" in enf:
-            kind = "r"
+    data = open(args.zip, "rb").read() if args.zip else download_zip()
+    z = zipfile.ZipFile(io.BytesIO(data))
+    rows = csv.DictReader(io.StringIO(z.read(CSV_NAME).decode("utf-8")))
+
+    out = {}
+    for r in rows:
+        if (r.get("active") or "").strip() != "1":
+            continue
+        kind = KIND.get((r.get("kind") or "").strip())
+        lat, lon = num(r.get("lat")), num(r.get("lng"))
+        if kind is None or lat is None or lon is None:
+            continue
+        if abs(lat) > 90 or abs(lon) > 180:
+            continue
+        lat, lon = round(lat, 5), round(lon, 5)
+        limit = num(r.get("limit_kmh"), int)
+        if limit is not None and not 5 <= limit <= 200:
+            limit = None
+        direction = num(r.get("direction_deg"), int)
+        if direction is not None:
+            direction %= 360
+        end_lat, end_lon = num(r.get("end_lat")), num(r.get("end_lng"))
+        if kind != "t" or end_lat is None or end_lon is None:
+            end_lat = end_lon = None
         else:
-            continue
-        for m in rel.members:
-            if m.type != "n" or m.role != "device":
-                continue
-            devices.setdefault(m.ref, {
-                "kind": kind,
-                "maxspeed": rel.tags.get("maxspeed"),
-                "direction": rel.tags.get("direction"),
-            })
+            end_lat, end_lon = round(end_lat, 5), round(end_lon, 5)
+        # id estável entre gerações: posição + tipo (o Pardal não traz id próprio)
+        rid = f"{lat:.5f}_{lon:.5f}_{kind}"
+        if direction is not None:
+            rid += f"_{direction}"
+        out[rid] = [rid, lat, lon, limit, direction, kind,
+                    (r.get("source") or "").strip(), end_lat, end_lon]
 
-    out = {}  # node id -> registro
-
-    # 2) câmeras de velocidade marcadas direto no nó
-    for n in osmium.FileProcessor(args.pbf, osmium.osm.NODE).with_filter(
-        osmium.filter.TagFilter(("highway", "speed_camera"))
-    ):
-        if not n.location.valid():
-            continue
-        out[n.id] = [
-            n.id,
-            round(n.location.lat, 5),
-            round(n.location.lon, 5),
-            parse_maxspeed(n.tags.get("maxspeed")),
-            parse_direction(n.tags.get("direction")),
-            "s",
-        ]
-
-    # 3) aparelhos das relações (o nó pode não ter tag nenhuma)
-    if devices:
-        for n in osmium.FileProcessor(args.pbf, osmium.osm.NODE).with_filter(
-            osmium.filter.IdFilter(devices.keys())
-        ):
-            if n.id not in devices or not n.location.valid():
-                continue
-            d = devices[n.id]
-            prev = out.get(n.id)
-            out[n.id] = [
-                n.id,
-                round(n.location.lat, 5),
-                round(n.location.lon, 5),
-                (prev[3] if prev and prev[3] is not None
-                 else parse_maxspeed(d["maxspeed"] or n.tags.get("maxspeed"))),
-                (prev[4] if prev and prev[4] is not None
-                 else parse_direction(n.tags.get("direction") or d["direction"])),
-                prev[5] if prev else d["kind"],
-            ]
-
-    radars = sorted(out.values(), key=lambda r: r[0])
+    radars = sorted(out.values(), key=lambda x: (x[1], x[2]))
     if len(radars) < args.min:
-        print(f"Só {len(radars)} radares (mínimo {args.min}): não publica.", file=sys.stderr)
-        sys.exit(1)
+        sys.exit(f"Só {len(radars)} radares (mínimo {args.min}): não publica.")
 
-    data = {
+    result = {
         "v": 1,
         "generated": dt.datetime.now(dt.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-        "attribution": "© colaboradores do OpenStreetMap (ODbL)",
+        "attribution": "© colaboradores do OpenStreetMap; Pardal (ODbL 1.0)",
+        "sources": license_sources(z),
         "count": len(radars),
         "radars": radars,
     }
     with open(args.out, "w", encoding="utf-8") as f:
-        json.dump(data, f, ensure_ascii=False, separators=(",", ":"))
-    speed = sum(1 for r in radars if r[5] == "s")
-    print(f"{len(radars)} radares ({speed} de velocidade, {len(radars) - speed} de sinal) -> {args.out}")
+        json.dump(result, f, ensure_ascii=False, separators=(",", ":"))
+    by = {k: sum(1 for x in radars if x[5] == k) for k in ("s", "r", "t")}
+    print(f"{len(radars)} radares (velocidade {by['s']}, sinal {by['r']}, trecho {by['t']}) -> {args.out}")
 
 
 if __name__ == "__main__":
