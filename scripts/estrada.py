@@ -8,21 +8,23 @@ Fontes:
     queda de barreira, outros perigos), pedágios, trechos de radar portátil da PRF, trechos com
     buracos (ICM do DNIT) e os limites de velocidade como trechos de via.
     (Os trechos com acidentes de moto existem no Pardal, mas não entram: decisão do usuário.)
-  - ANTT (dados.antt.gov.br, CC-BY): placas de proibido ultrapassar e postos da PRF das rodovias
-    concedidas.
+  - ANTT (dados.antt.gov.br, CC-BY): placas de proibido ultrapassar das rodovias concedidas.
+    O site da ANTT costuma recusar servidores de fora do Brasil (como os do GitHub): quando não
+    responde, vale a última cópia publicada na release (antt.json, --antt-cache).
 
 Só refaz o estado cujos dados mudaram: compara a assinatura (sha256 dos arquivos do Pardal no
 catalogo.json + data das planilhas da ANTT) com o índice publicado na última vez.
 
 Uso:
   python scripts/estrada.py SAIDA/ [--prev URL_OU_ARQUIVO_DO_INDICE] [--uf RN,PB] [--force]
+                             [--antt-cache URL_OU_ARQUIVO_DO_ANTT_JSON]
 Saída em SAIDA/: indice.json (sempre) e <UF>.json só dos estados que mudaram; o workflow publica
 esses arquivos como anexos da release "estrada" do repositório do site (fora do histórico do git).
 
 Formato de <UF>.json (o app lê em src/features/roadinfo/data.ts):
   {"v":1, "uf":"RN", "generated":"...", "tile":0.05,
    "tiles": [["<ty>:<tx>", {"b":[...], "h":[...], "t":[...], "p":[...], "x":[...], "n":[...],
-                            "f":[...], "l":[...]}], ...]}
+                            "l":[...]}], ...]}
   Coordenadas em inteiros de 1e-5 grau. Linhas: [lon0, lat0, dlon1, dlat1, ...] (diferenças).
   b lombadas      [lat, lon, tipo]            tipo: B lombada, T faixa elevada, R sonorizador
   h atenção       [lat, lon, tipo]            L passagem de nível, C curva, J cruzamento,
@@ -31,7 +33,6 @@ Formato de <UF>.json (o app lê em src/features/roadinfo/data.ts):
   p buracos       [nível, rodovia, linha]     nível 1 ruim, 2 péssimo; linha no sentido do trânsito
   x radar portát. [rodovia, linha]            vale nos dois sentidos
   n proib. ultr.  [lat, lon, rumo, metros, rodovia]   começo do trecho, no sentido do trânsito
-  f postos PRF    [lat, lon, nome, rodovia, km]
   l limites       [km/h, estimado 0/1, rumo|null, linha]   trechos de até ~1 km
 Um elemento de linha fica no quadrado do seu ponto do meio; o app lê o quadrado e os vizinhos.
 """
@@ -172,10 +173,9 @@ def antt_resource(dataset, want_name, fmt):
 
 
 def load_antt():
-    """(proibido ultrapassar por UF, postos da PRF por UF, assinatura)."""
+    """(proibido ultrapassar por UF, assinatura)."""
     nop_r = antt_resource("sinalizacao", "Proibido Ultrapassar", "CSV")
-    prf_r = antt_resource("prf", "postos", "JSON")
-    sig = f"{nop_r['url']}|{nop_r.get('last_modified')}|{prf_r['url']}|{prf_r.get('last_modified')}"
+    sig = f"{nop_r['url']}|{nop_r.get('last_modified')}"
 
     nopass = {}
     raw = fetch(nop_r["url"])
@@ -208,20 +208,25 @@ def load_antt():
             [round(start[0] * E5), round(start[1] * E5), round(head), round(length),
              (r.get("rodovia") or "").strip()])
 
-    prf = {}
-    data = fetch_json(prf_r["url"])
-    rows = next((v for v in data.values() if isinstance(v, list)), []) if isinstance(data, dict) else data
-    for r in rows:
-        if (r.get("situacao") or "Ativo").strip() != "Ativo":
-            continue
-        lat, lon = num(r.get("latitude")), num(r.get("longitude"))
-        if lat is None or lon is None:
-            continue
-        uf = (r.get("uf") or "").strip().upper()
-        prf.setdefault(uf, []).append(
-            [round(lat * E5), round(lon * E5), (r.get("nome_do_prf") or "Posto da PRF").strip(),
-             (r.get("rodovia") or "").strip(), (r.get("km_m") or "").strip().replace(",", ".")])
-    return nopass, prf, hashlib.sha256(sig.encode()).hexdigest()[:16]
+    return nopass, hashlib.sha256(sig.encode()).hexdigest()[:16]
+
+
+def load_antt_cached(out, cache_src):
+    """ANTT ao vivo; se o site dela não responder, a última cópia publicada (antt.json)."""
+    try:
+        nopass, sig = load_antt()
+        (out / "antt.json").write_text(
+            json.dumps({"sig": sig, "nopass": nopass}, ensure_ascii=False, separators=(",", ":")),
+            encoding="utf-8")
+        print(f"ANTT ao vivo: {sum(map(len, nopass.values()))} trechos de proibido ultrapassar")
+        return nopass, sig
+    except Exception as e:
+        print(f"ANTT não respondeu ao robô ({e}); usando a cópia anterior.")
+    if not cache_src:
+        raise RuntimeError("ANTT indisponível e sem cópia anterior (--antt-cache)")
+    c = fetch_json(cache_src) if re.match(r"https?://", cache_src) else json.loads(
+        Path(cache_src).read_text(encoding="utf-8"))
+    return c["nopass"], c["sig"]
 
 
 def _is_utf8(b):
@@ -246,7 +251,7 @@ def read_csv(z, uf, name):
     return list(csv.DictReader(io.StringIO(z.read(path).decode("utf-8"))))
 
 
-def build_uf(uf, zbytes, nopass, prf):
+def build_uf(uf, zbytes, nopass):
     z = zipfile.ZipFile(io.BytesIO(zbytes))
     tiles = {}
 
@@ -308,9 +313,6 @@ def build_uf(uf, zbytes, nopass, prf):
     for item in nopass.get(uf, []):
         put(item[0] / E5, item[1] / E5, "n", item)
         counts["n"] = counts.get("n", 0) + 1
-    for item in prf.get(uf, []):
-        put(item[0] / E5, item[1] / E5, "f", item)
-        counts["f"] = counts.get("f", 0) + 1
 
     return {
         "v": 1,
@@ -341,6 +343,7 @@ def main():
     ap.add_argument("--prev", help="índice publicado antes (URL ou arquivo)")
     ap.add_argument("--uf", help="só estes estados (ex.: RN,PB)")
     ap.add_argument("--force", action="store_true")
+    ap.add_argument("--antt-cache", help="antt.json publicado antes (URL ou arquivo)")
     args = ap.parse_args()
 
     out = Path(args.out)
@@ -349,7 +352,7 @@ def main():
     prev_ufs = prev.get("ufs", {}) if prev.get("v") == 1 else {}
 
     catalog = fetch_json(PARDAL + "catalogo.json")
-    nopass, prf, antt_sig = load_antt()
+    nopass, antt_sig = load_antt_cached(out, args.antt_cache)
     only = set(args.uf.upper().split(",")) if args.uf else None
 
     index = {
@@ -378,7 +381,7 @@ def main():
         if skip:
             continue
         zbytes = fetch(PARDAL + f"pardal-{uf}.zip")
-        data, counts = build_uf(uf, zbytes, nopass, prf)
+        data, counts = build_uf(uf, zbytes, nopass)
         body = json.dumps(data, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         (out / f"{uf}.json").write_bytes(body)
         index["ufs"][uf] = {

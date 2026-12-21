@@ -2,8 +2,8 @@
 # o app Rider Motion baixa:
 #   1) dados/radares-br.json (GitHub Pages): radares do Brasil inteiro; commit só se algum mudou;
 #   2) release "estrada" deste repositório: indice.json + um <UF>.json por estado (lombadas, pontos
-#      de atenção, pedágios, buracos, radar portátil, limites de velocidade, proibido ultrapassar e
-#      postos da PRF). Só os estados cujos dados mudaram são refeitos e reenviados. Os anexos da
+#      de atenção, pedágios, buracos, radar portátil, limites de velocidade e proibido
+#      ultrapassar). Só os estados cujos dados mudaram são refeitos e reenviados. Os anexos da
 #      release ficam fora do histórico do git, para o repositório não crescer a cada atualização.
 # O Pardal gera uma release por dia quando algo muda (03:17 de Brasília, com nova tentativa às
 # 09:17); o robô passa duas vezes por dia e não faz nada quando nada mudou.
@@ -65,7 +65,8 @@ jobs:
           FORCE=""
           if [ "${{ inputs.force }}" = "true" ]; then FORCE="--force"; fi
           python scripts/estrada.py estrada-out $FORCE \
-            --prev "https://github.com/${{ github.repository }}/releases/download/estrada/indice.json"
+            --prev "https://github.com/${{ github.repository }}/releases/download/estrada/indice.json" \
+            --antt-cache "https://github.com/${{ github.repository }}/releases/download/estrada/antt.json"
 
       - name: Publicar na release "estrada"
         run: |
@@ -77,6 +78,8 @@ jobs:
           if [ -n "$files" ]; then
             gh release upload estrada $files --clobber
           fi
+          # cópia da ANTT, para quando o site dela recusar o robô (só existe se ele respondeu)
+          if [ -f estrada-out/antt.json ]; then gh release upload estrada estrada-out/antt.json --clobber; fi
           # o índice vai por último: o app só vê a versão nova depois que os estados já subiram
           gh release upload estrada estrada-out/indice.json --clobber
           echo "Estados enviados: $(cat estrada-out/mudaram.txt | tr '\n' ' ')"
